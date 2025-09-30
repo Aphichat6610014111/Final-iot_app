@@ -1,0 +1,22 @@
+# LEDs (Status indicators)
+System: GPIO 25
+Alert: GPIO 26  
+Ultrasonic: GPIO 27
+Reserved: GPIO 32
+Door: GPIO 33
+
+# Relays (Room lights)  
+Bedroom: GPIO 14
+Living Room: GPIO 15
+Kitchen: GPIO 13 (เปลี่ยนจาก 16)
+
+# Sensors
+DHT Bedroom: GPIO 19
+DHT Living Room: GPIO 23  
+DHT Kitchen: GPIO 4
+Ultrasonic TRIG: GPIO 5
+Ultrasonic ECHO: GPIO 18
+TCRT5000: GPIO 34 (ADC)
+Button: GPIO 12
+OLED SCL: GPIO 22
+OLED SDA: GPIO 21

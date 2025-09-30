@@ -1,0 +1,733 @@
+# main.py - MicroPython (ESP32)
+# ปรับปรุง: เพิ่มการจัดการ WiFi ที่ทนทานขึ้น, queue ไฟล์, และการส่ง HTTP ที่ปลอดภัย
+
+import time
+import gc
+import ujson as json
+import uos
+import network
+import ntptime
+import machine
+from machine import Pin, I2C, ADC, time_pulse_us
+import dht
+import ssd1306
+
+# ถ้า urequests ไม่อยู่ ให้ upload urequests.py ไปใน filesystem ของบอร์ด (หรือใช้ upip ถ้าเฟิร์มแวร์รองรับ)
+try:
+    import urequests
+except Exception as e:
+    print("Warning: urequests import failed:", e)
+    urequests = None
+
+# -------------------- Configuration --------------------
+WIFI_SSID = "Somphit_2.4G"
+WIFI_PASSWORD = "0812666042"
+SERVER_IP = "192.168.1.198"    # IP ของเครื่อง backend (แปลงจาก SourceAddress ในการทดสอบ)
+# NOTE: If your PC's IPv4 changes, update this to the value shown by `ipconfig` for the Wi-Fi adapter.
+SERVER_PORT = 5000
+API_KEY = "my-secret-key"
+DEVICE_ID = "esp32-01"
+
+SEND_INTERVAL = 15           # วินาทีระหว่างการส่งข้อมูล (ปรับตามต้องการ)
+QUEUE_FILE = "send_queue.json"
+MAX_QUEUE = 20               # จำกัดขนาดคิวในเครื่อง
+HTTP_TIMEOUT = 15            # วินาที (socket timeout) - เพิ่มเป็น 15s เพื่อลด ETIMEDOUT
+SYNC_TIME = True             # พยายาม sync เวลา via NTP
+
+# Thresholds (tune ให้เหมาะกับฮาร์ดแวร์ของคุณ)
+TEMP_THRESHOLD = 32
+HUM_THRESHOLD = 70
+ULTRASONIC_THRESHOLD = 30
+TCRT_THRESHOLD = 2000
+
+# -------------------- Hardware setup (จากโค้ดเดิม) --------------------
+dht_sensors = {
+    "Bedroom": dht.DHT11(Pin(19)),
+    "Living Room": dht.DHT11(Pin(23)),
+    "Kitchen": dht.DHT11(Pin(4)),
+}
+
+trig = Pin(5, Pin.OUT)
+echo = Pin(18, Pin.IN)
+
+tcrt = ADC(Pin(34))
+tcrt.atten(ADC.ATTN_11DB)
+tcrt.width(ADC.WIDTH_12BIT)
+
+BUTTON_PIN = 12
+button = Pin(BUTTON_PIN, Pin.IN, Pin.PULL_UP)
+# Active level for the button (0 when wired to GND with internal pull-up). Set to 1 if wired to VCC with pull-down.
+BUTTON_ACTIVE_LEVEL = 0
+
+led_system = Pin(25, Pin.OUT)
+led_alert = Pin(26, Pin.OUT)
+led_ultrasonic = Pin(27, Pin.OUT)
+led_reserved = Pin(32, Pin.OUT)
+led_door = Pin(33, Pin.OUT)
+
+i2c = I2C(0, scl=Pin(22), sda=Pin(21))
+oled = ssd1306.SSD1306_I2C(128, 64, i2c)
+
+# -------------------- Utilities --------------------
+def connect_wifi(ssid, pwd, timeout=20, max_retries=4, toggle_recovery=True):
+    """Robust WiFi connect for MicroPython.
+    Uses isconnected()/ifconfig() to determine success. Toggles interface on failures to recover driver state.
+    Returns True if connected and has IP, otherwise False.
+    """
+    import network, time
+    sta = network.WLAN(network.STA_IF)
+    attempt = 0
+    while attempt < max_retries:
+        attempt += 1
+        try:
+            if not sta.active():
+                print("Activating STA interface")
+                sta.active(True)
+                time.sleep(0.2)
+            # clear previous state
+            try:
+                sta.disconnect()
+            except Exception:
+                pass
+            time.sleep(0.2)
+
+            print("Connecting attempt", attempt, "to", ssid)
+
+            # debug: list nearby APs (SSID, RSSI)
+            try:
+                aps = sta.scan()
+                print("Nearby APs:", [(a[0].decode(), a[3]) for a in aps])
+            except Exception as e:
+                print("scan() failed:", e)
+
+            sta.connect(ssid, pwd)
+            start = time.time()
+            while time.time() - start < timeout:
+                try:
+                    connected = sta.isconnected()
+                except Exception as e:
+                    print("isconnected() error:", e)
+                    connected = False
+                try:
+                    cfg = sta.ifconfig() if connected else None
+                except Exception as e:
+                    cfg = None
+                try:
+                    st = sta.status()
+                except Exception:
+                    st = None
+                print("  status():", st, " isconnected:", connected, " ifconfig:", cfg)
+                if connected and cfg and cfg[0] != '0.0.0.0':
+                    print("WiFi connected:", cfg)
+                    return True
+                time.sleep(0.6)
+
+            print("Connect attempt timed out")
+        except OSError as e:
+            print("OSError during connect:", e)
+        except Exception as e:
+            print("Unexpected error during connect:", e)
+
+        # toggle interface to recover internal driver state
+        if toggle_recovery:
+            try:
+                print("Toggling STA interface to recover")
+                sta.active(False)
+                time.sleep(1)
+                sta.active(True)
+                time.sleep(0.2)
+            except Exception as e:
+                print("Error toggling interface:", e)
+
+        time.sleep(1)
+
+    print("All WiFi connect attempts failed")
+    return False
+
+
+def try_sync_time():
+    try:
+        ntptime.settime()
+        print("Time synced:", time.localtime())
+        return True
+    except Exception as e:
+        print("NTP sync failed:", e)
+        return False
+
+
+# -------------------- Button helpers (boot and runtime long-press) --------------------
+def is_button_held(duration_s=2):
+    """Return True if button is held (active low) for at least duration_s seconds."""
+    try:
+        if button.value() != BUTTON_ACTIVE_LEVEL:
+            return False
+        start = time.time()
+        while time.time() - start < duration_s:
+            if button.value() != BUTTON_ACTIVE_LEVEL:
+                return False
+            time.sleep(0.05)
+        return True
+    except Exception as e:
+        print("Button hold check failed:", e)
+        return False
+
+
+def repl_button_sample(interval_s=0.2, samples=50):
+    """REPL helper: sample and print button.value() repeatedly for debugging wiring/logic."""
+    try:
+        import time
+        for i in range(samples):
+            print('sample', i, 'value', button.value())
+            time.sleep(interval_s)
+    except Exception as e:
+        print('repl_button_sample error', e)
+
+
+
+# -------------------- WiFi config persistence and AP fallback --------------------
+WIFI_CONFIG_FILE = "wifi_config.json"
+
+def load_wifi_config():
+    try:
+        with open(WIFI_CONFIG_FILE, "r") as f:
+            cfg = json.load(f)
+            return cfg.get("ssid"), cfg.get("password")
+    except Exception:
+        return None, None
+
+def save_wifi_config(ssid, password):
+    try:
+        with open(WIFI_CONFIG_FILE, "w") as f:
+            json.dump({"ssid": ssid, "password": password}, f)
+            print("Saved wifi config")
+            return True
+    except Exception as e:
+        print("Failed to save wifi config:", e)
+        return False
+
+def start_config_ap(ap_ssid="esp32-config", ap_password=None, timeout=300):
+    """Start AP mode and serve a simple web page to configure WiFi credentials.
+    Returns when credentials are saved to wifi_config.json or timeout reached.
+    """
+    import socket, network, time
+    ap = network.WLAN(network.AP_IF)
+    if not ap.active():
+        ap.active(True)
+    # If password provided and long enough, set secure AP; else open AP
+    if ap_password and len(ap_password) >= 8:
+        ap.config(essid=ap_ssid, password=ap_password)
+    else:
+        ap.config(essid=ap_ssid)
+    print("Started AP:", ap_ssid, "ip:", ap.ifconfig())
+
+    addr = socket.getaddrinfo('0.0.0.0', 80)[0][-1]
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(addr)
+    s.listen(1)
+    s.settimeout(1)
+
+    form = """
+<html>
+  <head><title>ESP32 WiFi Setup</title></head>
+  <body>
+    <h2>Configure WiFi</h2>
+    <form method="POST" action="/save">
+      SSID:<br><input name="ssid" type="text"><br>
+      Password:<br><input name="password" type="password"><br>
+      <input type="submit" value="Save">
+    </form>
+  </body>
+</html>
+"""
+
+    start = time.time()
+    saved = False
+    try:
+        while time.time() - start < timeout and not saved:
+            try:
+                cl, addr = s.accept()
+            except Exception:
+                time.sleep(0.1)
+                continue
+            print('Client connected from', addr)
+            cl_file = cl.makefile('rwb', 0)
+            try:
+                line = cl_file.readline()
+                if not line:
+                    cl.close()
+                    continue
+                # read request headers
+                request_line = line.decode()
+                method = request_line.split(' ')[0]
+                # read headers
+                content_length = 0
+                while True:
+                    h = cl_file.readline().decode().strip()
+                    if not h:
+                        break
+                    if h.lower().startswith('content-length:'):
+                        try:
+                            content_length = int(h.split(':',1)[1].strip())
+                        except Exception:
+                            content_length = 0
+                body = b''
+                if content_length:
+                    body = cl_file.read(content_length)
+
+                if method == 'POST' and request_line.find('/save') != -1:
+                    # parse form-urlencoded body
+                    try:
+                        pairs = body.decode().split('&')
+                        data = {}
+                        for p in pairs:
+                            if '=' in p:
+                                k,v = p.split('=',1)
+                                data[k] = v.replace('+',' ')
+                        ssid = data.get('ssid')
+                        password = data.get('password')
+                        if ssid:
+                            save_wifi_config(ssid, password)
+                            saved = True
+                            resp = 'HTTP/1.0 200 OK\r\nContent-type: text/html\r\n\r\n' + '<html><body><h3>Saved. Rebooting...</h3></body></html>'
+                            cl.send(resp)
+                            time.sleep(1)
+                            cl.close()
+                            break
+                    except Exception as e:
+                        print('Form parse error', e)
+                # default: serve form
+                resp = 'HTTP/1.0 200 OK\r\nContent-type: text/html\r\n\r\n' + form
+                cl.send(resp)
+                cl.close()
+            except Exception as e:
+                print('Client handling error', e)
+                try:
+                    cl.close()
+                except Exception:
+                    pass
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+        print('Stopping AP server')
+    # if saved, reboot to apply
+    if saved:
+        print('Configuration saved, rebooting...')
+        time.sleep(1)
+        machine.reset()
+    else:
+        print('AP config timeout or not saved')
+        return False
+
+
+
+def iso_timestamp():
+    tm = time.localtime()
+    return "{:04d}-{:02d}-{:02d}T{:02d}:{:02d}:{:02d}Z".format(tm[0], tm[1], tm[2], tm[3], tm[4], tm[5])
+
+
+def read_dht_safe(sensor):
+    try:
+        sensor.measure()
+        t = sensor.temperature()
+        h = sensor.humidity()
+        if t is None: t = 0.0
+        if h is None: h = 0.0
+        if not (-20 <= t <= 80): t = 0.0
+        if not (0 <= h <= 100): h = 0.0
+        return float(t), float(h)
+    except Exception as e:
+        print("DHT read error:", e)
+        return 0.0, 0.0
+
+
+def read_ultrasonic():
+    try:
+        trig.value(0)
+        time.sleep_us(5)
+        trig.value(1)
+        time.sleep_us(10)
+        trig.value(0)
+        pulse = time_pulse_us(echo, 1, 60000)  # timeout 60ms
+        if pulse is None or pulse <= 0:
+            return 300.0
+        distance = pulse / 58.0
+        return min(distance, 300.0)
+    except Exception as e:
+        print("Ultrasonic error:", e)
+        return 300.0
+
+
+def read_tcrt():
+    try:
+        return tcrt.read()
+    except Exception as e:
+        print("TCRT read error:", e)
+        return 0
+
+# Simple file-backed queue for failed payloads
+def load_queue():
+    try:
+        with open(QUEUE_FILE, "r") as f:
+            data = json.load(f)
+            if isinstance(data, list):
+                return data
+    except Exception:
+        pass
+    return []
+
+
+def save_queue(q):
+    try:
+        with open(QUEUE_FILE, "w") as f:
+            json.dump(q[-MAX_QUEUE:], f)
+    except Exception as e:
+        print("Queue save error:", e)
+
+
+def push_queue(payload):
+    q = load_queue()
+    q.append(payload)
+    if len(q) > MAX_QUEUE:
+        q = q[-MAX_QUEUE:]
+    save_queue(q)
+
+
+def pop_queue():
+    q = load_queue()
+    if not q:
+        return None
+    payload = q.pop(0)
+    save_queue(q)
+    return payload
+
+# Send payload by HTTP POST (with safer handling of urequests result)
+def send_payload(payload):
+    gc.collect()
+    if urequests is None:
+        print("Cannot send payload: urequests not available")
+        return False
+    url = "http://{}:{}/api/sensor".format(SERVER_IP, SERVER_PORT)
+    # Ensure we send the x-api-key header to authenticate with the server
+    if not API_KEY or API_KEY == 'my-secret-key':
+        print("Warning: Using default API_KEY. Consider changing API_KEY in main.py and setting API_KEY environment variable on server for production.")
+    headers = {"Content-Type": "application/json", "x-api-key": API_KEY}
+    # Some MicroPython builds don't provide usocket.setdefaulttimeout.
+    # Prefer passing timeout to urequests.post when available.
+
+    # Quick TCP pre-check to fail fast if server/port unreachable
+    try:
+        import usocket
+        sock = usocket.socket()
+        sock.settimeout(3)
+        try:
+            sock.connect((SERVER_IP, SERVER_PORT))
+            sock.close()
+            print("TCP pre-check succeeded to {}:{}".format(SERVER_IP, SERVER_PORT))
+        except Exception as e:
+            try:
+                sock.close()
+            except Exception:
+                pass
+            print("TCP pre-check failed:", e)
+            return False
+    except Exception as e:
+        # usocket may not be available; continue and let urequests handle timeouts
+        print("TCP pre-check not available or failed to create socket:", e)
+
+    res = None
+    try:
+        print("Sending HTTP POST to:", url)
+        # first try passing timeout to urequests (many urequests variants accept it)
+        try:
+            res = urequests.post(url, data=json.dumps(payload), headers=headers, timeout=HTTP_TIMEOUT)
+        except TypeError:
+            # urequests implementation may not accept timeout kwarg -> fallback
+            res = urequests.post(url, data=json.dumps(payload), headers=headers)
+        # urequests on some ports uses .status, on others .status_code
+        status = None
+        try:
+            status = res.status_code
+        except Exception:
+            try:
+                status = res.status
+            except Exception:
+                status = None
+        text = None
+        try:
+            text = res.text
+        except Exception:
+            try:
+                text = res.content
+            except Exception:
+                text = ''
+        print("HTTP POST -> status:", status, "text:", text)
+        try:
+            res.close()
+        except Exception:
+            pass
+        # consider 2xx as success
+        if isinstance(status, int) and 200 <= status < 300:
+            return True
+        # some servers may return None or non-int; treat 200 by text inspection
+        if status is None and isinstance(text, str) and 'success' in text.lower():
+            return True
+        return False
+    except Exception as e:
+        print("HTTP send failed:", e)
+        # if it's a timeout (Errno 116), print more guidance
+        try:
+            import errno
+            if hasattr(e, 'args') and e.args and isinstance(e.args[0], int) and e.args[0] == 116:
+                print("Detected ETIMEDOUT (116). Check server IP, firewall, and ensure server is reachable from ESP32.")
+        except Exception:
+            pass
+        try:
+            if res:
+                res.close()
+        except Exception:
+            pass
+        return False
+    finally:
+        gc.collect()
+
+# -------------------- Build payload from sensors --------------------
+def build_payload(send_all=True):
+    payload = {
+        "device_id": DEVICE_ID,
+        "sensors": {},
+        "ts": iso_timestamp()
+    }
+    # read all DHT sensors
+    for name, sensor in dht_sensors.items():
+        t, h = read_dht_safe(sensor)
+        payload["sensors"][name] = {"temp": t, "hum": h, "status": None}
+    # door/object group
+    tcrt_val = read_tcrt()
+    dist = read_ultrasonic()
+    payload["sensors"]["Door/Object"] = {"tcrt_value": int(tcrt_val), "distance_cm": float(dist)}
+    return payload
+
+# -------------------- OLED / LED display helper (ย่อจากของเดิม) --------------------
+def display_short(payload):
+    oled.fill(0)
+    try:
+        s = list(payload["sensors"].items())[0]
+        name, vals = s
+        oled.text(name, 0, 0)
+        oled.text("T:{:.1f} H:{:.0f}".format(vals.get("temp",0), vals.get("hum",0)), 0, 10)
+        oled.text("US:{:.1f}cm".format(payload["sensors"]["Door/Object"]["distance_cm"]), 0, 20)
+    except Exception:
+        oled.text("No data", 0, 0)
+    oled.show()
+
+
+# -------------------- OLED modes and display helpers (integrate provided UI) --------------------
+modes = list(dht_sensors.keys()) + ["Door/Object"]
+current_mode = 0
+last_press = 0
+debounce_time = 300  # ms
+
+door_open_requested = False
+DEBUG_DOOR_LOG = True  # Set to True to print US/TCRT readings to serial while in Door/Object mode
+
+def update_leds(temp=None, hum=None, distance=None, tcrt_value=None):
+    global current_mode, door_open_requested
+    # LED Temp/Humidity Alert สำหรับโหมด DHT
+    if modes and current_mode in range(len(dht_sensors)) and temp is not None and hum is not None:
+        try:
+            led_alert.value(1 if (temp >= TEMP_THRESHOLD or hum > HUM_THRESHOLD) else 0)
+        except Exception:
+            pass
+
+    # LED Ultrasonic & TCRT - update whenever values are provided (not only when in Door/Object mode)
+    if distance is not None:
+        try:
+            led_ultrasonic.value(1 if distance < ULTRASONIC_THRESHOLD else 0)
+        except Exception:
+            pass
+    if tcrt_value is not None:
+        try:
+            if tcrt_value < TCRT_THRESHOLD:
+                led_reserved.value(0)
+                door_open_requested = False
+            else:
+                led_reserved.value(1)
+                door_open_requested = True
+        except Exception:
+            pass
+    try:
+        led_door.value(1 if door_open_requested else 0)
+    except Exception:
+        pass
+
+def display_oled(payload, mode_name):
+    """Display sensor data on OLED by mode, using already-built payload to avoid extra sensor reads."""
+    global door_open_requested
+    oled.fill(0)
+    try:
+        # Treat Door/Object specially; other names are DHT sensor rooms
+        if mode_name != "Door/Object" and mode_name in payload.get("sensors", {}):
+            # DHT mode: show only Temp and Humidity for the selected room
+            vals = payload["sensors"][mode_name]
+            temp = vals.get("temp", 0)
+            hum = vals.get("hum", 0)
+            oled.text(mode_name, 0, 0)
+            oled.text("Temp: {:.1f}C".format(temp), 0, 10)
+            oled.text("Hum: {:.1f}%".format(hum), 0, 20)
+            update_leds(temp=temp, hum=hum)
+        else:
+            # Door/Object mode - format exactly as requested
+            try:
+                obj = payload["sensors"].get("Door/Object", {})
+                tcrt_value = int(obj.get("tcrt_value", 0))
+                distance = float(obj.get("distance_cm", 300.0))
+            except Exception:
+                tcrt_value = 0
+                distance = 300.0
+            # Update LEDs according to these readings
+            update_leds(distance=distance, tcrt_value=tcrt_value)
+            if DEBUG_DOOR_LOG:
+                try:
+                    print('Door/Object readings - distance:', distance, 'cm, tcrt:', tcrt_value)
+                except Exception:
+                    pass
+            # Display lines: Door, US, TCRT
+            oled.text("Door: {}".format("OPEN" if door_open_requested else "CLOSED"), 0, 0)
+            oled.text("US: {:.1f} cm".format(distance), 0, 10)
+            oled.text("TCRT: {}".format(tcrt_value), 0, 20)
+    except Exception as e:
+        try:
+            oled.text("Display error", 0, 0)
+            oled.text(str(e), 0, 10)
+        except Exception:
+            pass
+    oled.show()
+
+# -------------------- Main --------------------
+led_system.value(1)
+last_send = 0
+
+# Connect WiFi at start
+ssid_saved, pwd_saved = load_wifi_config()
+connected = False
+# If button held at boot, start AP config mode immediately
+try:
+    if is_button_held(duration_s=2):
+        print("Button held at boot — entering AP config mode")
+        try:
+            start_config_ap()
+        except Exception as e:
+            print("Failed to start AP config from boot button:", e)
+except Exception as e:
+    print("Boot-time button check failed:", e)
+if ssid_saved:
+    print("Found saved WiFi config:", ssid_saved)
+    try:
+        connected = connect_wifi(ssid_saved, pwd_saved, timeout=20)
+    except Exception as e:
+        print("Error while connecting saved config:", e)
+else:
+    print("No saved WiFi config")
+
+if not connected and WIFI_SSID:
+    print("Trying default WIFI_SSID:", WIFI_SSID)
+    try:
+        connected = connect_wifi(WIFI_SSID, WIFI_PASSWORD, timeout=20)
+    except Exception as e:
+        print("Error while connecting default config:", e)
+
+if connected:
+    if SYNC_TIME:
+        try_sync_time()
+else:
+    print("Failed to connect to WiFi at boot. Starting AP config mode so you can set SSID/password.")
+    # start AP config - this will reboot after saving
+    try:
+        start_config_ap()
+    except Exception as e:
+        print("Failed to start AP config:", e)
+
+while True:
+    # Runtime: allow entering AP config mode by holding the button for 3 seconds
+    try:
+        if is_button_held(duration_s=3):
+            print("Button held at runtime — entering AP config mode")
+            try:
+                start_config_ap()
+            except Exception as e:
+                print("Failed to start AP config from runtime button:", e)
+            # if start_config_ap returns (timeout or failure), continue main loop
+    except Exception as e:
+        print("Runtime button check failed:", e)
+
+    now = time.time()
+    payload = build_payload()
+
+    # Mode switch by short button press (debounced)
+    try:
+        now_ms = time.ticks_ms()
+        if button.value() == BUTTON_ACTIVE_LEVEL:
+            if time.ticks_diff(now_ms, last_press) > debounce_time:
+                current_mode = (current_mode + 1) % len(modes)
+                last_press = now_ms
+    except Exception as e:
+        # If button read fails, continue
+        print('Button read error (short press):', e)
+
+    # Update LEDs and display according to current mode
+    try:
+        # Prepare values for update_leds
+        # For DHT modes, extract the matching sensor
+        mode_name = modes[current_mode]
+        if mode_name in payload.get("sensors", {}):
+            vals = payload["sensors"][mode_name]
+            t = vals.get("temp", 0)
+            h = vals.get("hum", 0)
+            display_oled(payload, mode_name)
+            update_leds(temp=t, hum=h)
+        else:
+            # Door/Object mode
+            obj = payload.get("sensors", {}).get("Door/Object", {})
+            dist = float(obj.get("distance_cm", 300.0)) if obj else 300.0
+            tcrt_val = int(obj.get("tcrt_value", 0)) if obj else 0
+            # Use thresholds: ultrasonic < ULTRASONIC_THRESHOLD, tcrt >= TCRT_THRESHOLD => door open
+            display_oled(payload, "Door/Object")
+            update_leds(distance=dist, tcrt_value=tcrt_val)
+    except Exception as e:
+        print('Display/LED update error:', e)
+
+    # Periodic send (avoid sending too often)
+    if now - last_send >= SEND_INTERVAL:
+        # ensure WiFi
+        sta = network.WLAN(network.STA_IF)
+        if not sta.isconnected():
+            print("WiFi disconnected, trying to reconnect...")
+            connect_wifi(WIFI_SSID, WIFI_PASSWORD, timeout=10)
+        # First try to flush queue
+        queued_sent = 0
+        while True:
+            qitem = pop_queue()
+            if not qitem:
+                break
+            ok = send_payload(qitem)
+            if not ok:
+                print("Queued item send failed, requeue")
+                push_queue(qitem)
+                break
+            queued_sent += 1
+            time.sleep(0.2)
+        # send current payload
+        ok = send_payload(payload)
+        if not ok:
+            print("Push to queue (send failed)")
+            push_queue(payload)
+        else:
+            print("Sent current payload OK")
+        last_send = now
+
+    # light sleep-ish loop to reduce busy-wait (still update OLED every 0.5s like original)
+    for _ in range(5):
+        time.sleep(0.1)
